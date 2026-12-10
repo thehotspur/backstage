@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Development-only pages that link the application's local tools: API
+//// docs, errors, the app watcher, requests, routes, the runtime and, when
+//// the app has one, the local mail outbox.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as app
+//// import mailbag
+//// import pooka/http
+//// import backstage
+////
+//// main() {
+////   let routes = [app.get("/", fn(_request) { http.text(200, "Bookshop") })]
+////   let routes = backstage.mount_with_mail(
+////     "/dev",
+////     "/docs",
+////     "Bookshop",
+////     routes,
+////     app.Environment.Development,
+////     mailbag.Preview("build/outbox.sqlite3")
+////   )
+////   assert routes != []
+//// }
+//// ```
+
+module backstage
+
+import hotspur as app
+import blueprint
+import hotspur/development
+import hotspur/live_reload
+import pooka/env
+import pooka/file
+import pooka/http
+import pooka/int
+import pooka/json.{JArray, JInt, JNull, JObject, JString, Json}
+import pooka/list
+import pooka/otp/system
+import pooka/string
+import mailbag
+
+/// Mount the tool hub separately from the API explorer.
+mount(
+  base: String,
+  docs: String,
+  title: String,
+  routes: List(app.Route),
+  environment: app.Environment
+) -> List(app.Route) {
+  _mount(base, docs, title, routes, environment, None)
+}
+
+/// `mount`, with the local mail outbox at `base + "/mail"`: every message
+/// the app delivered to `outbox`, with its text, its HTML in a sandboxed
+/// frame, and its source. Like the other tools it exists only in
+/// development.
+mount_with_mail(
+  base: String,
+  docs: String,
+  title: String,
+  routes: List(app.Route),
+  environment: app.Environment,
+  outbox: mailbag.Preview
+) -> List(app.Route) {
+  _mount(base, docs, title, routes, environment, Some(outbox))
+}
+
+_mount(
+  base: String,
+  docs: String,
+  title: String,
+  routes: List(app.Route),
+  environment: app.Environment,
+  mail: Option(mailbag.Preview)
+) -> List(app.Route) {
+  match environment == app.Environment.Development && _path(base) && _path(docs) && base != docs {
+    False -> routes
+    True -> {
+      let documented = blueprint.mount_tools(
+        docs,
+        base,
+        title,
+        routes,
+        environment
+      )
+      let outbox = match mail {
+        Some(found) -> _mail_routes(base, docs, found)
+        None -> []
+      }
+      list.flatten([
+        [
+          app.get(base, fn(_) { _dashboard(base, docs, mail != None) }).named(
+            "DevTools.index"
+          ),
+          app.get(base + "/watcher", fn(_) { _watcher(base, docs) }).named(
+            "DevTools.watcher"
+          ),
+          app.get(base + "/watcher.json", fn(_) {
+            _json(_watcher_journal())
+          }).named("DevTools.watcherJournal"),
+          app.get(base + "/runtime.json", fn(_) {
+            _json(_snapshot())
+          }).named("DevTools.runtimeSnapshot"),
+          app.get_named(base + "/assets/:name", fn(_, params) {
+            _asset(params)
+          }).named("DevTools.asset"),
+          app.get(base + "/routes", fn(_) {
+            _page(
+              base,
+              docs,
+              "Routes",
+              _route_table(routes),
+              False
+            )
+          }).named("DevTools.routes"),
+          app.get(base + "/runtime", fn(_) { _runtime(base, docs) }).named(
+            "DevTools.runtime"
+          )
+        ],
+        outbox,
+        documented
+      ])
+    }
+  }
+}
+
+_path(path: String) -> Bool {
+  string.starts_with(path, "/") && !string.ends_with(path, "/") && !string.contains(
+    path,
+    "//"
+  ) &&
+  list.all(string.to_list(path), fn(c) {
+    c == 47 || c == 45 || c == 95 || c >= 48 && c <= 57 ||
+    c >= 65 && c <= 90 || c >= 97 && c <= 122
+  })
+}
+
+_dashboard(base: String, docs: String, mail: Bool) -> http.Response {
+  let cards =
+  _card(docs, "{ }", "API docs", "Browse and try documented endpoints") +
+  _card(base + "/errors", "!", "Error tracker", "Inspect recent server errors") +
+  _card(base + "/watcher", "↻", "App watcher", "Watch reloads and file changes") +
+  _card(base + "/requests", "⇄", "Requests", "Inspect recent HTTP requests") +
+  _card(base + "/routes", "↳", "Routes", "Browse registered routes") +
+  _card(base + "/runtime", "▣", "Runtime", "Watch processes, memory and load") +
+  match mail {
+    True -> _card(
+      base + "/mail",
+      "✉",
+      "Mail",
+      "Read mail the app delivered locally"
+    )
+    False -> ""
+  }
+  _page(
+    base,
+    docs,
+    "Development tools",
+    "<nav class=\"tools-grid\" aria-label=\"Development tools\">" + cards + "</nav>",
+    False
+  )
+}
+
+_card(path: String, symbol: String, title: String, detail: String) -> String {
+  "<a class=\"tool-card\" href=\"" + path + "\"><span class=\"tool-icon\" aria-hidden=\"true\">" +
+  symbol + "</span><strong>" + title + "</strong><span>" + detail + "</span></a>"
+}
+
+_route_table(routes: List(app.Route)) -> String {
+  match routes {
+    [] -> "<p class=\"quiet\">No application routes registered.</p>"
+    _ -> {
+      let count = list.length(routes)
+      let label = int.to_string(count) + match count {
+        1 -> " route"
+        _ -> " routes"
+      }
+      let rows = string.join(list.map(routes, _route_row), "")
+      "<div class=\"route-table-wrap\"><table class=\"route-table\">" +
+      "<caption>" + label + " in dispatch order</caption>" +
+      "<thead><tr><th scope=\"col\">Method</th><th scope=\"col\">Path</th><th scope=\"col\">Action</th></tr></thead>" +
+      "<tbody>" + rows + "</tbody></table></div>"
+    }
+  }
+}
+
+_route_row(route: app.Route) -> String {
+  let method = http.method_to_string(route.method)
+  let action = match route.name {
+    Some(label) -> "<code>" + development.escape_html(label) + "</code>"
+    None -> "<span class=\"quiet\" aria-label=\"Unnamed action\">—</span>"
+  }
+  "<tr><td><span class=\"method " + development.escape_html(
+    string.lowercase(method)
+  ) + "\">" +
+  development.escape_html(method) + "</span></td><td><code class=\"route-path\">" +
+  development.escape_html(route.path) + "</code></td><td>" + action + "</td></tr>"
+}
+
+_watcher(base: String, docs: String) -> http.Response {
+  let body = "<div id=\"watcher\" data-journal=\"" + base + "/watcher.json\" data-stream=\"" + live_reload.path() + "\">" +
+  "<div id=\"watcher-banner\" class=\"banner\" role=\"status\"><strong>Connecting…</strong></div>" +
+  "<p class=\"quiet\">Source changes rebuild and restart the app; view and stylesheet edits reload without a restart. A change that does not build leaves the last good build running.</p>" +
+  "<ol id=\"watcher-events\" class=\"events\"></ol></div>" +
+  "<script src=\"" + base + "/assets/watcher.js\" defer></script>"
+  _page(base, docs, "App watcher", body, True)
+}
+
+_runtime(base: String, docs: String) -> http.Response {
+  let body = "<p id=\"runtime-status\" class=\"paused\" role=\"status\">Loading…</p>" +
+  "<div id=\"runtime\" data-source=\"" + base + "/runtime.json\"></div>" +
+  "<script src=\"" + base + "/assets/runtime.js\" defer></script>"
+  _page(base, docs, "Runtime", body, False)
+}
+
+_json(body: String) -> http.Response {
+  http.json(200, body).with_header("cache-control", "no-store")
+}
+
+_asset(params: app.Params) -> http.Response {
+  let name = match params.get("name") {
+    Some(found) -> found
+    None -> ""
+  }
+  let contents = match name {
+    "runtime.js" | "watcher.js" | "backstage.css" -> _browser_file(
+      name
+    )
+    _ -> None
+  }
+  match contents {
+    Some(bytes) -> http.response(200).with_body(bytes).with_header(
+      "content-type",
+      match string.ends_with(name, ".css") {
+        True -> "text/css; charset=utf-8"
+        False -> "text/javascript; charset=utf-8"
+      }
+    ).with_header("cache-control", "no-store").with_header(
+      "x-content-type-options",
+      "nosniff"
+    )
+    None -> http.text(404, "Not found")
+  }
+}
+
+_page(base: String, docs: String, title: String, content: String, watcher: Bool) -> http.Response {
+  let meta = match watcher {
+    True -> "<meta name=\"hotspur-reload\" content=\"off\">"
+    False -> ""
+  }
+  http.html(
+    200,
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"data:,\">" + meta +
+    "<title>" + title + " · Hotspur</title><link rel=\"stylesheet\" href=\"" +
+    docs + "/hotspur.css\"><link rel=\"stylesheet\" href=\"" + docs + "/blueprint.css\"><link rel=\"stylesheet\" href=\"" + base + "/assets/backstage.css\"></head><body>" +
+    "<header class=\"top\"><div><small>Hotspur development</small><h1>" + title + "</h1></div>" +
+    "<a class=\"tool-button\" href=\"" + base + "\">Development tools</a></header><main class=\"sheet\">" +
+    content + "</main></body></html>"
+  ).with_header("cache-control", "no-store")
+}
+
+// --- mail ---------------------------------------------------------------------
+
+_mail_routes(base: String, docs: String, outbox: mailbag.Preview) -> List(
+  app.Route,
+) {
+  [
+    app.get(base + "/mail", fn(_) { _mail_list(base, docs, outbox) }).named(
+      "DevTools.mail"
+    ),
+    app.get_named(base + "/mail/:id", fn(_, params) {
+      _mail_message(base, docs, outbox, params.get("id"))
+    }).named("DevTools.mailMessage"),
+    app.get_named(base + "/mail/:id/html", fn(_, params) {
+      _mail_html(outbox, params.get("id"))
+    }).named("DevTools.mailHtml")
+  ]
+}
+
+_mail_path(base: String, id: String) -> String {
+  base + "/mail/" + http.percent_encode(id)
+}
+
+_mail_list(base: String, docs: String, outbox: mailbag.Preview) -> http.Response {
+  let #(status, content) = match outbox.messages(50) {
+    Ok([]) -> #(
+      200,
+      "<p class=\"quiet\">No mail yet. Messages the app delivers to its local outbox appear here.</p>"
+    )
+    Ok(entries) -> #(
+      200,
+      "<div class=\"route-table-wrap\"><table class=\"route-table\"><caption>The newest 50 messages. Nothing here was sent.</caption>" +
+      "<thead><tr><th scope=\"col\">Subject</th><th scope=\"col\">To</th><th scope=\"col\">From</th></tr></thead><tbody>" +
+      string.join(
+        list.map(entries, fn(entry: mailbag.PreviewMessage) {
+          let message = entry.message
+          "<tr><td><a href=\"" + _e(_mail_path(base, entry.id)) + "\">" + _e(
+            message.subject
+          ) + "</a></td><td>" + _e(message.recipient) + "</td><td>" + _e(
+            message.sender
+          ) + "</td></tr>"
+        }),
+        ""
+      ) +
+      "</tbody></table></div>"
+    )
+    Error(_) -> #(503, "<p>The outbox is unavailable.</p>")
+  }
+  _page(base, docs, "Mail", content, False).with_status(status)
+}
+
+_mail_message(
+  base: String,
+  docs: String,
+  outbox: mailbag.Preview,
+  id: Option(String)
+) -> http.Response {
+  let found = match id {
+    Some(key) -> outbox.message(key)
+    None -> Ok(None)
+  }
+  let back = "<p><a href=\"" + _e(base) + "/mail\">← Mail</a></p>"
+  let #(status, title, content) = match found {
+    Ok(Some(entry)) -> {
+      let message = entry.message
+      #(
+        200,
+        message.subject,
+        back + "<div class=\"route-table-wrap\"><table class=\"route-table mail-details\"><tbody>" +
+        _detail("From", _e(message.sender)) +
+        _detail("To", _e(message.recipient)) +
+        _detail("Subject", _e(message.subject)) +
+        _detail("Delivery ID", "<code>" + _e(entry.id) + "</code>") +
+        "</tbody></table></div><h2>HTML</h2><iframe class=\"mail-frame\" title=\"The message as HTML\" sandbox src=\"" + _e(
+          _mail_path(base, entry.id)
+        ) + "/html\"></iframe><h2>Plain text</h2><pre class=\"mail-text\">" + _e(
+          message.text
+        ) + "</pre><details><summary>HTML source</summary><pre class=\"mail-text\">" + _e(
+          message.html
+        ) + "</pre></details>"
+      )
+    }
+    Ok(None) -> #(
+      404,
+      "No such message",
+      back + "<p>That message is not in the outbox.</p>"
+    )
+    Error(_) -> #(503, "Mail", back + "<p>The outbox is unavailable.</p>")
+  }
+  _page(base, docs, title, content, False).with_status(status)
+}
+
+_detail(label: String, value: String) -> String {
+  "<tr><th scope=\"row\">" + label + "</th><td>" + value + "</td></tr>"
+}
+
+// The message's own HTML, for the sandboxed frame on its page: no scripts,
+// no requests out, and only this site may frame it.
+_mail_html(outbox: mailbag.Preview, id: Option(String)) -> http.Response {
+  let found = match id {
+    Some(key) -> outbox.message(key)
+    None -> Ok(None)
+  }
+  match found {
+    Ok(Some(entry)) -> http.html(200, entry.message.html)
+      .with_header(
+      "content-security-policy",
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; sandbox"
+    )
+      .with_header("x-frame-options", "SAMEORIGIN")
+      .with_header("cache-control", "no-store")
+      .with_header("referrer-policy", "no-referrer")
+    Ok(None) -> http.text(404, "No such message")
+    Error(_) -> http.text(503, "The outbox is unavailable")
+  }
+}
+
+_e(text: String) -> String {
+  development.escape_html(text)
+}
+
+// --- runtime ------------------------------------------------------------------
+
+_os_name() -> String {
+  match env.os() {
+    "nt" -> "win32/nt"
+    name -> "unix/" + name
+  }
+}
+
+// The serve journal, or an empty list when the app runs without serve.
+_watcher_journal() -> String {
+  match file.read("build/hotspur-watcher.json") {
+    Ok(text) -> text
+    Error(_) -> "[]"
+  }
+}
+
+// What the runtime page shows, as JSON. Process names and functions are
+// shown; process state, messages and arguments never are.
+_snapshot() -> String {
+  let release = system.release()
+  let counts = system.counts()
+  let memory = system.memory()
+  let load = system.load()
+  let processes = list.filter_map(system.processes(), system.process_info)
+  let pair = fn(used: Int, limit: Int) { JArray([JInt(used), JInt(limit)]) }
+  json.encode(
+    JObject([
+      #(
+        "system",
+        JObject([
+          #("otp_release", JString(release.otp)),
+          #("erts", JString(release.erts)),
+          #("uptime_ms", JInt(system.uptime())),
+          #("schedulers", JInt(system.schedulers())),
+          #(
+            "logical_processors",
+            _optional_count(system.logical_processors()),
+          ),
+          #("os", JString(_os_name())),
+          #("node", JString(system.node_name())),
+        ]),
+      ),
+      #(
+        "counts",
+        JObject([
+          #("processes", pair(counts.processes, counts.process_limit)),
+          #("ports", pair(counts.ports, counts.port_limit)),
+          #("atoms", pair(counts.atoms, counts.atom_limit)),
+          #("ets", pair(counts.ets_tables, counts.ets_limit)),
+        ]),
+      ),
+      #(
+        "memory",
+        JObject([
+          #("total", JInt(memory.total)),
+          #("processes", JInt(memory.processes)),
+          #("binary", JInt(memory.binary)),
+          #("ets", JInt(memory.ets)),
+          #("atom", JInt(memory.atom)),
+          #("code", JInt(memory.code)),
+          #("system", JInt(memory.system)),
+        ]),
+      ),
+      #(
+        "load",
+        JObject([
+          #("run_queue", JInt(load.run_queue)),
+          #("reductions", JInt(load.reductions)),
+          #("garbage_collections", JInt(load.garbage_collections)),
+          #("reclaimed_bytes", JInt(load.reclaimed_bytes)),
+          #("io_input_bytes", JInt(load.input_bytes)),
+          #("io_output_bytes", JInt(load.output_bytes)),
+        ]),
+      ),
+      #(
+        "top_memory",
+        _process_list(
+          _top(processes, fn(found: system.ProcessInfo) { found.memory }),
+        ),
+      ),
+      #(
+        "top_reductions",
+        _process_list(
+          _top(processes, fn(found: system.ProcessInfo) { found.reductions }),
+        ),
+      ),
+      #(
+        "queued",
+        _process_list(
+          list.filter(processes, fn(found: system.ProcessInfo) {
+            found.queue > 0
+          }),
+        ),
+      ),
+      #(
+        "applications",
+        JArray(
+          list.map(system.applications(), fn(app: system.Application) {
+            JObject([
+              #("name", JString(app.name)),
+              #("version", JString(app.version)),
+              #("description", JString(app.description)),
+            ])
+          }),
+        ),
+      ),
+    ]),
+  )
+}
+
+// The twelve processes with the most of `measure`.
+_top(
+  processes: List(system.ProcessInfo),
+  measure: fn(system.ProcessInfo) -> Int,
+) -> List(system.ProcessInfo) {
+  processes
+  |> list.sort_by(fn(left, right) {
+    int.compare(measure(right), measure(left))
+  })
+  |> list.take(12)
+}
+
+_process_list(processes: List(system.ProcessInfo)) -> Json {
+  JArray(
+    list.map(processes, fn(found: system.ProcessInfo) {
+      JObject([
+        #("name", JString(found.name)),
+        #("memory", JInt(found.memory)),
+        #("reductions", JInt(found.reductions)),
+        #("queue", JInt(found.queue)),
+        #("status", JString(found.status)),
+        #("current", JString(found.current)),
+      ])
+    }),
+  )
+}
+
+_optional_count(count: Option(Int)) -> Json {
+  match count {
+    Some(found) -> JInt(found)
+    None -> JNull()
+  }
+}
+
+// One of this spur's browser files, by name, from its priv directory.
+_browser_file(name: String) -> Option(BitArray) {
+  match system.private_directory("backstage") {
+    Some(directory) -> match file.read_bytes(directory + "/backstage/" + name) {
+      Ok(bytes) -> Some(bytes)
+      Error(_) -> None
+    }
+    None -> None
+  }
+}

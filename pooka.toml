@@ -1,0 +1,22 @@
+name = "backstage"
+version = "0.1.0"
+description = "Development tools for Hotspur apps: the dashboard, request monitor, watcher, runtime view and mail preview"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "backstage" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/backstage/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+hotspur = ">= 0.1.0 and < 0.2.0"
+pooka_stdlib = ">= 0.6.0 and < 1.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+pooka_json = ">= 1.0.0 and < 2.0.0"
+pooka_otp = ">= 1.4.0 and < 2.0.0"
+whiplash = ">= 1.1.0 and < 2.0.0"
+mailbag = ">= 1.0.0 and < 2.0.0"
+blueprint = { git = "https://github.com/thehotspur/blueprint", tag = "v0.1.0" }
+
+[dev-dependencies]
+pooka_httpc = ">= 1.0.0 and < 2.0.0"

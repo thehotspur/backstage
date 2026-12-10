@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* The runtime and app watcher pages, on top of hotspur.css and blueprint.css. */
+.stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .75rem; margin: 0 0 1.25rem; }
+.stat { background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: .75rem 1rem; }
+.stat b { display: block; font-size: 1.35rem; font-weight: 500; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font: 400 .66rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .1em; }
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: .25rem 1rem 1rem; margin-bottom: 1rem; }
+.panel h2 { font-size: .98rem; margin: 1rem 0 .6rem; }
+.meter { position: relative; height: .3rem; border-radius: 4px; background: var(--soft); overflow: hidden; min-width: 6rem; }
+.meter i { position: absolute; inset: 0 auto 0 0; background: var(--post); }
+.meter.high i { background: var(--delete); }
+.memory-bar { display: flex; height: .5rem; border-radius: 4px; overflow: hidden; margin: .5rem 0; background: var(--soft); }
+.memory-bar i { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin: 0; padding: 0; list-style: none; font-size: .9rem; }
+.legend li::before { content: ""; display: inline-block; width: .7rem; height: .7rem; border-radius: 4px; margin-right: .35rem; background: var(--swatch); vertical-align: -.05rem; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 1rem; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+.paused { color: var(--muted); font-size: .9rem; }
+.banner { display: flex; gap: .75rem; align-items: baseline; padding: .8rem 1rem; border: 1px solid var(--line); border-left: 2px solid var(--muted); border-radius: 4px; background: var(--card); margin-bottom: 1rem; }
+.banner.ok { border-left-color: var(--post); }
+.banner.bad { border-left-color: var(--delete); }
+.banner.busy { border-left-color: var(--put); }
+.banner strong { font-size: 1.05rem; }
+.events { list-style: none; margin: 0; padding: 0; }
+.events li { display: grid; grid-template-columns: 5.5rem 9rem 1fr; gap: .75rem; padding: .5rem 0; border-bottom: 1px solid var(--line); align-items: start; }
+.events time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.kind { font-weight: 500; }
+.kind.ok { color: var(--post); } .kind.bad { color: var(--delete); } .kind.busy { color: var(--put); } .kind.view { color: var(--get); }
+.files { margin: 0; padding: 0; list-style: none; }
+.output { margin: .5rem 0 0; padding: .75rem; max-height: 22rem; overflow: auto; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap; }
+@media (max-width: 40rem) { .events li { grid-template-columns: 1fr; gap: .2rem; } }
+
+/* The shared .grid lets text break between any letters; in these tables
+   words, numbers and headings stay whole. */
+#runtime .grid th, #runtime .grid td { overflow-wrap: normal; word-break: normal; }
+#runtime .grid th, #runtime .num { white-space: nowrap; }
+#runtime .grid td:first-child { white-space: normal; }
+#runtime .grid .mono { overflow-wrap: anywhere; }
+#runtime .meter { width: 100%; }
+#runtime .use { width: 30%; }
+#runtime .use span { display: block; font-size: .8rem; color: var(--muted); }
+
+/* Mail: the delivered message in a sandboxed frame, and its text. */
+.mail-details th { width: 9rem; text-align: left; white-space: nowrap; }
+.mail-frame { width: 100%; min-height: 22rem; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+.mail-text { white-space: pre-wrap; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 4px; background: var(--card); overflow-x: auto; }

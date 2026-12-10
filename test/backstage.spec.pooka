@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module backstage_test
+
+import hotspur as app
+import backstage
+import hotspur/live_reload
+import pooka/file
+import pooka/http
+import pooka/json.{JObject}
+import pooka/list
+import pooka/string
+import mailbag
+
+_get(routes: List(app.Route), environment: app.Environment, path: String) -> http.Response {
+  app.dispatch(routes, environment, http.default_request().with_path(path))
+}
+
+_app() -> List(app.Route) {
+  [
+    app.get("/api/books", fn(_) { http.json(200, "[]") })
+      .documented(app.Contract("Books", JObject([]), None)),
+    app.get("/other-failure", fn(_) -> http.Response {
+      panic as "test failure"
+    })
+  ]
+}
+
+test "the development hub links separate tools and keeps the explorer focused" {
+  let dev = app.Environment.Development
+  let routes = backstage.mount("/dev", "/docs", "Books API", _app(), dev)
+  let assert Ok(hub) = _get(routes, dev, "/dev").text()
+  let assert Ok(docs) = _get(routes, dev, "/docs").text()
+  let assert Ok(errors) = _get(routes, dev, "/dev/errors").text()
+  let assert Ok(watcher) = _get(routes, dev, "/dev/watcher").text()
+  assert string.contains(hub, "href=\"/docs\"")
+  assert string.contains(hub, "href=\"/dev/errors\"")
+  assert string.contains(hub, "href=\"/dev/watcher\"")
+  assert string.contains(docs, "id=\"operations\"")
+  assert !string.contains(docs, "tools-grid")
+  assert !string.contains(docs, "request-inspector")
+  assert !string.contains(errors, "id=\"operations\"")
+  assert string.contains(errors, "Unresolved")
+  assert string.contains(errors, "Resolved")
+  assert string.contains(watcher, "data-stream=\"/__hotspur/reload\"")
+  assert string.contains(watcher, "data-journal=\"/dev/watcher.json\"")
+  assert live_reload.inject(_get(routes, dev, "/dev/watcher")).text() == Ok(
+    watcher
+  )
+  assert _get(routes, dev, "/dev/routes").status == 200
+  assert _get(routes, dev, "/dev/runtime").status == 200
+}
+
+test "the error tracker records undocumented application failures" {
+  let dev = app.Environment.Development
+  let routes = backstage.mount("/dev", "/docs", "Books API", _app(), dev)
+  let failure = _get(routes, dev, "/other-failure")
+  let assert Some(id) = failure.header("x-request-id")
+  let assert Ok(history) = _get(routes, dev, "/docs/requests.json").text()
+  assert failure.status == 500
+  assert string.contains(history, "/other-failure")
+  assert string.contains(history, id)
+  assert _get(routes, dev, "/docs/requests/" + id).status == 200
+}
+
+test "the development hub and its tools stay unmounted in production" {
+  let prod = app.Environment.Production
+  let routes = backstage.mount("/dev", "/docs", "Books API", _app(), prod)
+  assert _get(routes, prod, "/dev").status == 404
+  assert _get(routes, prod, "/dev/errors").status == 404
+  assert _get(routes, prod, "/dev/watcher").status == 404
+  assert _get(routes, prod, "/docs").status == 404
+  assert _get(routes, prod, "/api/books").status == 200
+}
+
+test "routes render an accessible table in dispatch order with escaped labels" {
+  let dev = app.Environment.Development
+  let routes = [
+    app.get("/sample/<path>", fn(_) { http.text(200, "ok") }).named(
+      "Route.<action>"
+    ),
+    app.post("/sample", fn(_) { http.text(200, "ok") })
+  ]
+  let routes = backstage.mount("/dev", "/docs", "Example", routes, dev)
+  let assert Ok(html) = _get(routes, dev, "/dev/routes").text()
+  assert string.contains(html, "<table class=\"route-table\">")
+  assert string.contains(html, "<th scope=\"col\">Action</th>")
+  assert string.contains(html, "<caption>2 routes in dispatch order</caption>")
+  assert string.contains(html, "method get\">GET")
+  assert string.contains(html, "/sample/&lt;path&gt;")
+  assert string.contains(html, "Route.&lt;action&gt;")
+  assert string.contains(html, "Unnamed action")
+  assert !string.contains(html, "<pre>")
+}
+
+test "an error has its own page and reopens when it happens again" {
+  let dev = app.Environment.Development
+  let routes = backstage.mount("/dev", "/docs", "Example", _app(), dev)
+  assert _get(routes, dev, "/other-failure").status == 500
+  let assert Ok(history) = _get(routes, dev, "/docs/requests.json").text()
+  let assert [_, group, ..] = string.split(history, "\"group_id\":\"")
+  let assert [id, ..] = string.split(group, "\"")
+  let path = "/dev/errors/" + id
+  let assert Ok(page) = _get(routes, dev, path).text()
+  assert string.contains(page, "Back to error tracker")
+  assert string.contains(page, "data-id=\"" + id + "\"")
+  let resolve = http.default_request().with_method(http.Post()).with_path(
+    path + "/resolved"
+  )
+  assert app.dispatch(routes, dev, resolve).status == 403
+  let resolve = resolve.with_header("x-hotspur-error-action", "1")
+  assert app.dispatch(routes, dev, resolve).text() == Ok("true")
+  let assert Ok(resolved) = _get(routes, dev, "/docs/requests.json").text()
+  assert string.contains(resolved, "\"resolved\":true")
+  let reopen = resolve.with_path(path + "/unresolved")
+  assert app.dispatch(routes, dev, reopen).text() == Ok("false")
+  assert app.dispatch(routes, dev, resolve).text() == Ok("true")
+  assert _get(routes, dev, "/other-failure").status == 500
+  let assert Ok(reopened) = _get(routes, dev, "/docs/requests.json").text()
+  assert !string.contains(reopened, "\"resolved\":true")
+}
+
+test "the runtime and watcher pages read live JSON and their own assets" {
+  let dev = app.Environment.Development
+  let routes = backstage.mount("/dev", "/docs", "Books API", _app(), dev)
+  let snapshot = _get(routes, dev, "/dev/runtime.json")
+  assert snapshot.header("cache-control") == Some("no-store")
+  let assert Ok(text) = snapshot.text()
+  list.each(
+    [
+      "\"otp_release\"",
+      "\"memory\"",
+      "\"top_memory\"",
+      "\"applications\"",
+      "\"run_queue\""
+    ],
+    fn(key) {
+      assert string.contains(text, key)
+    }
+  )
+  let assert Ok(journal) = _get(routes, dev, "/dev/watcher.json").text()
+  assert string.starts_with(journal, "[")
+  let script = _get(routes, dev, "/dev/assets/runtime.js")
+  assert script.status == 200
+  assert script.header("content-type") == Some("text/javascript; charset=utf-8")
+  assert _get(routes, dev, "/dev/assets/backstage.css").status == 200
+  assert _get(routes, dev, "/dev/assets/blueprint.js").status == 404
+  assert _get(routes, dev, "/dev/assets/hotspur.js").status == 404
+  assert _get(routes, dev, "/dev/assets/..%2Fblueprint%2Fblueprint.js").status == 404
+  let assert Ok(runtime) = _get(routes, dev, "/dev/runtime").text()
+  assert string.contains(runtime, "/dev/assets/runtime.js")
+  let prod = app.Environment.Production
+  let production = backstage.mount("/dev", "/docs", "Books API", _app(), prod)
+  assert _get(production, prod, "/dev/runtime.json").status == 404
+  assert _get(production, prod, "/dev/watcher.json").status == 404
+}
+
+test "the mail tool lists the outbox and shows each message safely" {
+  let path = "build/test-dev-mail.sqlite3"
+  let _ = file.delete(path)
+  let outbox = mailbag.Preview(path)
+  let assert Ok(Nil) = outbox.initialize()
+  let assert Ok(Nil) = outbox.send(
+    "order:1",
+    mailbag.Message(
+      "shop@example.test",
+      "reader@example.test",
+      "<b>Digest",
+      "New books",
+      "<img src=x onerror=alert(1)>"
+    )
+  )
+  let dev = app.Environment.Development
+  let routes = backstage.mount_with_mail(
+    "/dev",
+    "/docs",
+    "Books API",
+    _app(),
+    dev,
+    outbox
+  )
+  let assert Ok(hub) = _get(routes, dev, "/dev").text()
+  assert string.contains(hub, "href=\"/dev/mail\"")
+  let listed = _get(routes, dev, "/dev/mail")
+  assert listed.status == 200
+  assert listed.header("cache-control") == Some("no-store")
+  let assert Ok(list_html) = listed.text()
+  assert string.contains(list_html, "href=\"/dev/mail/order%3A1\"")
+  assert string.contains(list_html, "&lt;b&gt;Digest")
+  // The message page shows the text and the escaped source, and frames
+  // the HTML from its own sandboxed route.
+  let assert Ok(shown) = _get(routes, dev, "/dev/mail/order%3A1").text()
+  assert string.contains(shown, "New books")
+  assert string.contains(shown, "&lt;img")
+  assert !string.contains(shown, "<img src=x")
+  assert string.contains(
+    shown,
+    "<iframe class=\"mail-frame\" title=\"The message as HTML\" sandbox src=\"/dev/mail/order%3A1/html\""
+  )
+  let framed = _get(routes, dev, "/dev/mail/order%3A1/html")
+  assert framed.text() == Ok("<img src=x onerror=alert(1)>")
+  let assert Some(policy) = framed.header("content-security-policy")
+  assert string.contains(policy, "default-src 'none'")
+  assert string.contains(policy, "sandbox")
+  // Live reload leaves the sandboxed message alone.
+  assert live_reload.inject(framed).text() == framed.text()
+  assert _get(routes, dev, "/dev/mail/missing").status == 404
+  assert _get(routes, dev, "/dev/mail/missing/html").status == 404
+  // Without an outbox there is no mail tool, and in production no tools.
+  let plain = backstage.mount("/dev", "/docs", "Books API", _app(), dev)
+  let assert Ok(plain_hub) = _get(plain, dev, "/dev").text()
+  assert !string.contains(plain_hub, "/dev/mail")
+  let production = backstage.mount_with_mail(
+    "/dev",
+    "/docs",
+    "Books API",
+    _app(),
+    app.Environment.Production,
+    outbox
+  )
+  assert !list.any(production, fn(route: app.Route) {
+    string.starts_with(route.path, "/dev")
+  })
+  assert file.delete(path) == Ok(Nil)
+}
+
+test "an empty outbox says so" {
+  let path = "build/test-dev-mail-empty.sqlite3"
+  let _ = file.delete(path)
+  let outbox = mailbag.Preview(path)
+  let assert Ok(Nil) = outbox.initialize()
+  let dev = app.Environment.Development
+  let routes = backstage.mount_with_mail(
+    "/dev",
+    "/docs",
+    "API",
+    [],
+    dev,
+    outbox
+  )
+  let assert Ok(html) = _get(routes, dev, "/dev/mail").text()
+  assert string.contains(html, "No mail yet")
+  assert file.delete(path) == Ok(Nil)
+}
