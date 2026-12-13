@@ -1,37 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//// Development-only pages that link the application's local tools: API
-//// docs, errors, the app watcher, requests, routes, the runtime and, when
-//// the app has one, the local mail outbox.
+//// Development tools for Hotspur apps: a dashboard at `/dev` with the app
+//// watcher, the routes, the runtime and, when the app has one, the local
+//// mail outbox, and a card for every tool the app's other spurs add.
+////
+//// Spurs such as blueprint and blackbox register their pages when they are
+//// mounted, so the dashboard lists only what the app installed. Everything
+//// here exists only in development. `hotspur install backstage` mounts it
+//// in `application.pooka`:
 ////
 //// ```pooka
 //// module main
 ////
 //// import hotspur as app
-//// import mailbag
 //// import pooka/http
 //// import backstage
 ////
 //// main() {
 ////   let routes = [app.get("/", fn(_request) { http.text(200, "Bookshop") })]
-////   let routes = backstage.mount_with_mail(
-////     "/dev",
-////     "/docs",
-////     "Bookshop",
-////     routes,
-////     app.Environment.Development,
-////     mailbag.Preview("build/outbox.sqlite3")
-////   )
-////   assert routes != []
+////   let application = app.Application(routes, [], [], app.Environment.Development, True)
+////   let mounted = backstage.mount(application)
+////   assert mounted.routes != routes
 //// }
 //// ```
 
 module backstage
 
 import hotspur as app
-import blueprint
 import hotspur/development
 import hotspur/live_reload
+import hotspur/theme
+import hotspur/tools as registry
 import pooka/env
 import pooka/file
 import pooka/http
@@ -42,60 +41,43 @@ import pooka/otp/system
 import pooka/string
 import mailbag
 
-/// Mount the tool hub separately from the API explorer.
-mount(
-  base: String,
-  docs: String,
-  title: String,
-  routes: List(app.Route),
-  environment: app.Environment
-) -> List(app.Route) {
-  _mount(base, docs, title, routes, environment, None)
+/// Mount the dashboard at `/dev`.
+mount(application: app.Application) -> app.Application {
+  mount_at("/dev", application)
 }
 
-/// `mount`, with the local mail outbox at `base + "/mail"`: every message
-/// the app delivered to `outbox`, with its text, its HTML in a sandboxed
-/// frame, and its source. Like the other tools it exists only in
-/// development.
-mount_with_mail(
-  base: String,
-  docs: String,
-  title: String,
-  routes: List(app.Route),
-  environment: app.Environment,
-  outbox: mailbag.Preview
-) -> List(app.Route) {
-  _mount(base, docs, title, routes, environment, Some(outbox))
+/// `mount`, at `base`.
+mount_at(base: String, application: app.Application) -> app.Application {
+  _mount(base, application, None)
+}
+
+/// `mount`, with the local mail outbox at `/dev/mail`: every message the
+/// app delivered to `outbox`, with its text, its HTML in a sandboxed frame,
+/// and its source.
+mount_with_mail(application: app.Application, outbox: mailbag.Preview) -> app.Application {
+  _mount("/dev", application, Some(outbox))
 }
 
 _mount(
   base: String,
-  docs: String,
-  title: String,
-  routes: List(app.Route),
-  environment: app.Environment,
+  application: app.Application,
   mail: Option(mailbag.Preview)
-) -> List(app.Route) {
-  match environment == app.Environment.Development && _path(base) && _path(docs) && base != docs {
-    False -> routes
+) -> app.Application {
+  match application.environment == app.Environment.Development && _path(base) {
+    False -> application
     True -> {
-      let documented = blueprint.mount_tools(
-        docs,
-        base,
-        title,
-        routes,
-        environment
-      )
+      registry.set_dashboard(base)
+      let routes = application.routes
       let outbox = match mail {
-        Some(found) -> _mail_routes(base, docs, found)
+        Some(found) -> _mail_routes(base, found)
         None -> []
       }
-      list.flatten([
+      application.with_routes(list.flatten([
         [
-          app.get(base, fn(_) { _dashboard(base, docs, mail != None) }).named(
+          app.get(base, fn(_) { _dashboard(base, mail != None) }).named(
             "DevTools.index"
           ),
-          app.get(base + "/watcher", fn(_) { _watcher(base, docs) }).named(
+          app.get(base + "/watcher", fn(_) { _watcher(base) }).named(
             "DevTools.watcher"
           ),
           app.get(base + "/watcher.json", fn(_) {
@@ -108,21 +90,15 @@ _mount(
             _asset(params)
           }).named("DevTools.asset"),
           app.get(base + "/routes", fn(_) {
-            _page(
-              base,
-              docs,
-              "Routes",
-              _route_table(routes),
-              False
-            )
+            _page(base, "Routes", _route_table(routes), False)
           }).named("DevTools.routes"),
-          app.get(base + "/runtime", fn(_) { _runtime(base, docs) }).named(
+          app.get(base + "/runtime", fn(_) { _runtime(base) }).named(
             "DevTools.runtime"
           )
         ],
         outbox,
-        documented
-      ])
+        routes
+      ]))
     }
   }
 }
@@ -138,35 +114,42 @@ _path(path: String) -> Bool {
   })
 }
 
-_dashboard(base: String, docs: String, mail: Bool) -> http.Response {
-  let cards =
-  _card(docs, "{ }", "API docs", "Browse and try documented endpoints") +
-  _card(base + "/errors", "!", "Error tracker", "Inspect recent server errors") +
-  _card(base + "/watcher", "↻", "App watcher", "Watch reloads and file changes") +
-  _card(base + "/requests", "⇄", "Requests", "Inspect recent HTTP requests") +
-  _card(base + "/routes", "↳", "Routes", "Browse registered routes") +
-  _card(base + "/runtime", "▣", "Runtime", "Watch processes, memory and load") +
-  match mail {
-    True -> _card(
-      base + "/mail",
-      "✉",
-      "Mail",
-      "Read mail the app delivered locally"
+// The dashboard's own pages, then a card for each tool the app's spurs
+// registered, in the order they were mounted.
+_dashboard(base: String, mail: Bool) -> http.Response {
+  let own = [
+    #(base + "/watcher", "↻", "App watcher", "Watch reloads and file changes"),
+    #(base + "/routes", "↳", "Routes", "Browse registered routes"),
+    #(base + "/runtime", "▣", "Runtime", "Watch processes, memory and load"),
+  ]
+  let own = match mail {
+    True -> list.append(
+      own,
+      #(base + "/mail", "✉", "Mail", "Read mail the app delivered locally")
     )
-    False -> ""
+    False -> own
   }
+  let installed = list.map(registry.registered(), fn(tool: registry.Tool) {
+    #(tool.path, tool.symbol, tool.title, tool.detail)
+  })
+  let cards = list.map(list.concat(own, installed), fn(card) {
+    let #(path, symbol, title, detail) = card
+    _card(path, symbol, title, detail)
+  })
   _page(
     base,
-    docs,
     "Development tools",
-    "<nav class=\"tools-grid\" aria-label=\"Development tools\">" + cards + "</nav>",
+    "<nav class=\"tools-grid\" aria-label=\"Development tools\">" + string.join(
+      cards,
+      ""
+    ) + "</nav>",
     False
   )
 }
 
 _card(path: String, symbol: String, title: String, detail: String) -> String {
-  "<a class=\"tool-card\" href=\"" + path + "\"><span class=\"tool-icon\" aria-hidden=\"true\">" +
-  symbol + "</span><strong>" + title + "</strong><span>" + detail + "</span></a>"
+  "<a class=\"tool-card\" href=\"" + _e(path) + "\"><span class=\"tool-icon\" aria-hidden=\"true\">" +
+  _e(symbol) + "</span><strong>" + _e(title) + "</strong><span>" + _e(detail) + "</span></a>"
 }
 
 _route_table(routes: List(app.Route)) -> String {
@@ -200,20 +183,20 @@ _route_row(route: app.Route) -> String {
   development.escape_html(route.path) + "</code></td><td>" + action + "</td></tr>"
 }
 
-_watcher(base: String, docs: String) -> http.Response {
+_watcher(base: String) -> http.Response {
   let body = "<div id=\"watcher\" data-journal=\"" + base + "/watcher.json\" data-stream=\"" + live_reload.path() + "\">" +
   "<div id=\"watcher-banner\" class=\"banner\" role=\"status\"><strong>Connecting…</strong></div>" +
   "<p class=\"quiet\">Source changes rebuild and restart the app; view and stylesheet edits reload without a restart. A change that does not build leaves the last good build running.</p>" +
   "<ol id=\"watcher-events\" class=\"events\"></ol></div>" +
   "<script src=\"" + base + "/assets/watcher.js\" defer></script>"
-  _page(base, docs, "App watcher", body, True)
+  _page(base, "App watcher", body, True)
 }
 
-_runtime(base: String, docs: String) -> http.Response {
+_runtime(base: String) -> http.Response {
   let body = "<p id=\"runtime-status\" class=\"paused\" role=\"status\">Loading…</p>" +
   "<div id=\"runtime\" data-source=\"" + base + "/runtime.json\"></div>" +
   "<script src=\"" + base + "/assets/runtime.js\" defer></script>"
-  _page(base, docs, "Runtime", body, False)
+  _page(base, "Runtime", body, False)
 }
 
 _json(body: String) -> http.Response {
@@ -229,6 +212,7 @@ _asset(params: app.Params) -> http.Response {
     "runtime.js" | "watcher.js" | "backstage.css" -> _browser_file(
       name
     )
+    "hotspur.css" -> Some(<<theme.css():utf8>>)
     _ -> None
   }
   match contents {
@@ -246,7 +230,7 @@ _asset(params: app.Params) -> http.Response {
   }
 }
 
-_page(base: String, docs: String, title: String, content: String, watcher: Bool) -> http.Response {
+_page(base: String, title: String, content: String, watcher: Bool) -> http.Response {
   let meta = match watcher {
     True -> "<meta name=\"hotspur-reload\" content=\"off\">"
     False -> ""
@@ -256,7 +240,7 @@ _page(base: String, docs: String, title: String, content: String, watcher: Bool)
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"data:,\">" + meta +
     "<title>" + title + " · Hotspur</title><link rel=\"stylesheet\" href=\"" +
-    docs + "/hotspur.css\"><link rel=\"stylesheet\" href=\"" + docs + "/blueprint.css\"><link rel=\"stylesheet\" href=\"" + base + "/assets/backstage.css\"></head><body>" +
+    base + "/assets/hotspur.css\"><link rel=\"stylesheet\" href=\"" + base + "/assets/backstage.css\"></head><body>" +
     "<header class=\"top\"><div><small>Hotspur development</small><h1>" + title + "</h1></div>" +
     "<a class=\"tool-button\" href=\"" + base + "\">Development tools</a></header><main class=\"sheet\">" +
     content + "</main></body></html>"
@@ -265,15 +249,15 @@ _page(base: String, docs: String, title: String, content: String, watcher: Bool)
 
 // --- mail ---------------------------------------------------------------------
 
-_mail_routes(base: String, docs: String, outbox: mailbag.Preview) -> List(
+_mail_routes(base: String, outbox: mailbag.Preview) -> List(
   app.Route,
 ) {
   [
-    app.get(base + "/mail", fn(_) { _mail_list(base, docs, outbox) }).named(
+    app.get(base + "/mail", fn(_) { _mail_list(base, outbox) }).named(
       "DevTools.mail"
     ),
     app.get_named(base + "/mail/:id", fn(_, params) {
-      _mail_message(base, docs, outbox, params.get("id"))
+      _mail_message(base, outbox, params.get("id"))
     }).named("DevTools.mailMessage"),
     app.get_named(base + "/mail/:id/html", fn(_, params) {
       _mail_html(outbox, params.get("id"))
@@ -285,7 +269,7 @@ _mail_path(base: String, id: String) -> String {
   base + "/mail/" + http.percent_encode(id)
 }
 
-_mail_list(base: String, docs: String, outbox: mailbag.Preview) -> http.Response {
+_mail_list(base: String, outbox: mailbag.Preview) -> http.Response {
   let #(status, content) = match outbox.messages(50) {
     Ok([]) -> #(
       200,
@@ -310,12 +294,11 @@ _mail_list(base: String, docs: String, outbox: mailbag.Preview) -> http.Response
     )
     Error(_) -> #(503, "<p>The outbox is unavailable.</p>")
   }
-  _page(base, docs, "Mail", content, False).with_status(status)
+  _page(base, "Mail", content, False).with_status(status)
 }
 
 _mail_message(
   base: String,
-  docs: String,
   outbox: mailbag.Preview,
   id: Option(String)
 ) -> http.Response {
@@ -351,7 +334,7 @@ _mail_message(
     )
     Error(_) -> #(503, "Mail", back + "<p>The outbox is unavailable.</p>")
   }
-  _page(base, docs, title, content, False).with_status(status)
+  _page(base, title, content, False).with_status(status)
 }
 
 _detail(label: String, value: String) -> String {

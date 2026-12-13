@@ -1,6 +1,7 @@
 name = "backstage"
-hotspur = ">= 0.1.0 and < 0.2.0"
+hotspur = ">= 0.2.0 and < 1.0.0"
 kind = "development"
+install = "mount"
 usage = """
-let routes = backstage.mount("/dev", "/docs", "My API", routes.all(), environment)
+backstage.mount(application)
 """

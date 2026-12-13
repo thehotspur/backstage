@@ -8,7 +8,7 @@ Development tools for Hotspur apps: one dashboard for the API explorer, errors, 
 ## Installation
 
 ```sh
-hotspur add spur backstage
+hotspur install backstage
 ```
 
 ## Usage
@@ -17,23 +17,21 @@ hotspur add spur backstage
 module main
 
 import hotspur as app
-import mailbag
 import pooka/http
 import backstage
 
 main() {
   let routes = [app.get("/", fn(_request) { http.text(200, "Bookshop") })]
-  let routes = backstage.mount_with_mail(
-    "/dev",
-    "/docs",
-    "Bookshop",
-    routes,
-    app.Environment.Development,
-    mailbag.Preview("build/outbox.sqlite3")
-  )
-  assert routes != []
+  let application = app.Application(routes, [], [], app.Environment.Development, True)
+  let mounted = backstage.mount(application)
+  assert mounted.routes != routes
 }
 ```
+
+The dashboard at `/dev` shows the app watcher, the routes and the runtime,
+and a card for every tool the app's other spurs add, such as blueprint's
+API explorer or blackbox's errors. `mount_with_mail` adds the local mail
+outbox. It exists only in development.
 
 ## Licence
 
